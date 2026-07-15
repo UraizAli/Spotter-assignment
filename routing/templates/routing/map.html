@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fuel-Optimized Route</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --line:#1f2937; --accent:#38bdf8; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    #app { display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
+    #sidebar { background: var(--bg); color: #e5e7eb; padding: 20px; overflow-y: auto; border-right: 1px solid var(--line); }
+    #map { height: 100vh; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 12px; margin-bottom: 18px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+    input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: #e5e7eb; font-size: 14px; }
+    button { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 8px; background: var(--accent); color: #082f49; font-weight: 600; font-size: 14px; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: default; }
+    .error { margin-top: 14px; color: #fca5a5; font-size: 13px; }
+    .summary { margin-top: 20px; display: none; }
+    .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+    .card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .card .v { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .meta { color: var(--muted); font-size: 12px; margin-top: 12px; }
+    .stops { margin-top: 18px; }
+    .stops h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+    .stop { display: flex; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; background: var(--panel); }
+    .dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; flex: none; }
+    .stop .name { font-size: 13px; font-weight: 600; }
+    .stop .det { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .maplibregl-popup-content { color: #111; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="sidebar">
+      <h1>Fuel-Optimized Route</h1>
+      <div class="sub">USA route with cheapest fuel stops (10 MPG, 500-mile range).</div>
+
+      <form id="form">
+        <label for="start">Start</label>
+        <input id="start" name="start" value="Chicago, IL" autocomplete="off" />
+        <label for="finish">Finish</label>
+        <input id="finish" name="finish" value="Houston, TX" autocomplete="off" />
+        <button type="submit" id="go">Plan route</button>
+      </form>
+
+      <div id="error" class="error"></div>
+
+      <div id="summary" class="summary">
+        <div class="cards">
+          <div class="card"><div class="k">Total cost</div><div class="v" id="cost">–</div></div>
+          <div class="card"><div class="k">Distance</div><div class="v" id="dist">–</div></div>
+          <div class="card"><div class="k">Gallons</div><div class="v" id="gal">–</div></div>
+          <div class="card"><div class="k">Refuel stops</div><div class="v" id="refuels">–</div></div>
+        </div>
+        <div class="meta" id="meta"></div>
+        <div class="stops"><h2>Fuel stops</h2><div id="stoplist"></div></div>
+      </div>
+    </div>
+    <div id="map"></div>
+  </div>
+
+  <script>
+    const COLORS = { start: "#22c55e", finish: "#ef4444", origin_fill: "#a855f7", fuel_stop: "#f59e0b" };
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: "raster",
+            tiles: ["https://a.tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            tileSize: 256,
+            attribution: "&copy; OpenStreetMap contributors",
+          },
+        },
+        layers: [{ id: "osm", type: "raster", source: "osm" }],
+      },
+      center: [-95, 38],
+      zoom: 3.4,
+    });
+
+    map.addControl(new maplibregl.NavigationControl(), "top-right");
+
+    const EMPTY = { type: "FeatureCollection", features: [] };
+
+    map.on("load", () => {
+      map.addSource("route", { type: "geojson", data: EMPTY });
+
+      map.addLayer({
+        id: "route-line", type: "line", source: "route",
+        filter: ["==", ["geometry-type"], "LineString"],
+        paint: { "line-color": "#38bdf8", "line-width": 4, "line-opacity": 0.9 },
+      });
+
+      map.addLayer({
+        id: "route-points", type: "circle", source: "route",
+        filter: ["==", ["geometry-type"], "Point"],
+        paint: {
+          "circle-radius": ["match", ["get", "kind"], "start", 7, "finish", 7, 5],
+          "circle-color": ["match", ["get", "kind"],
+            "start", COLORS.start, "finish", COLORS.finish,
+            "origin_fill", COLORS.origin_fill, "fuel_stop", COLORS.fuel_stop, "#64748b"],
+          "circle-stroke-width": 2, "circle-stroke-color": "#0f172a",
+        },
+      });
+
+      map.on("click", "route-points", (e) => {
+        const p = e.features[0].properties;
+        const coords = e.features[0].geometry.coordinates.slice();
+        let html = `<strong>${p.name || p.kind}</strong>`;
+        if (p.price_per_gallon) {
+          html += `<br/>$${(+p.price_per_gallon).toFixed(3)}/gal`
+            + `<br/>${(+p.gallons).toFixed(1)} gal &middot; $${(+p.cost_usd).toFixed(2)}`
+            + `<br/>mile ${(+p.mile_marker).toFixed(0)}`;
+        }
+        new maplibregl.Popup().setLngLat(coords).setHTML(html).addTo(map);
+      });
+      map.on("mouseenter", "route-points", () => map.getCanvas().style.cursor = "pointer");
+      map.on("mouseleave", "route-points", () => map.getCanvas().style.cursor = "");
+
+      loadRoute();
+    });
+
+    const $ = (id) => document.getElementById(id);
+
+    document.getElementById("form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      loadRoute();
+    });
+
+    async function loadRoute() {
+      const start = $("start").value.trim();
+      const finish = $("finish").value.trim();
+      if (!start || !finish) return;
+
+      $("error").textContent = "";
+      $("go").disabled = true;
+      $("go").textContent = "Planning…";
+
+      try {
+        const res = await fetch(`/api/route/?start=${encodeURIComponent(start)}&finish=${encodeURIComponent(finish)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Could not plan this route.");
+
+        map.getSource("route").setData(data.map);
+        fitTo(data.map);
+        renderSummary(data);
+      } catch (err) {
+        $("error").textContent = err.message;
+        $("summary").style.display = "none";
+      } finally {
+        $("go").disabled = false;
+        $("go").textContent = "Plan route";
+      }
+    }
+
+    function fitTo(fc) {
+      const line = fc.features.find((f) => f.geometry.type === "LineString");
+      if (!line) return;
+      const b = new maplibregl.LngLatBounds();
+      line.geometry.coordinates.forEach((c) => b.extend(c));
+      map.fitBounds(b, { padding: 60, duration: 800 });
+    }
+
+    function renderSummary(d) {
+      $("cost").textContent = "$" + d.fuel.total_cost_usd.toLocaleString();
+      $("dist").textContent = Math.round(d.route.total_distance_miles).toLocaleString() + " mi";
+      $("gal").textContent = d.fuel.total_gallons.toLocaleString();
+      $("refuels").textContent = d.fuel.number_of_refuel_stops;
+      $("meta").textContent =
+        `${d.start.name} → ${d.finish.name} · ${d.external_api_calls} external call(s)`
+        + (d.cached ? " · cached" : "")
+        + (d.warnings && d.warnings.length ? ` · ${d.warnings.join("; ")}` : "");
+
+      const list = $("stoplist");
+      list.innerHTML = "";
+      d.fuel_stops.forEach((s) => {
+        const color = s.is_origin_fill ? COLORS.origin_fill : COLORS.fuel_stop;
+        const el = document.createElement("div");
+        el.className = "stop";
+        el.innerHTML =
+          `<span class="dot" style="background:${color}"></span>`
+          + `<div><div class="name">#${s.order} ${s.name}</div>`
+          + `<div class="det">${s.city || ""}${s.state ? ", " + s.state : ""} · `
+          + `$${s.price_per_gallon}/gal · ${s.gallons_purchased} gal · $${s.stop_cost_usd} · mile ${Math.round(s.mile_marker)}</div></div>`;
+        list.appendChild(el);
+      });
+      $("summary").style.display = "block";
+    }
+  </script>
+</body>
+</html>
